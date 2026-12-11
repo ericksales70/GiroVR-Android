@@ -3,12 +3,15 @@
 		"enable": true,
 		"window_x": 0,
 		"window_y": 0,
-		"window_width": 1920,
-		"window_height": 864,
+		"window_width": 2400,
+		"window_height": 1080,
 		"render_width": 1344,
 		"render_height": 1210,
 		"fov_horizontal": 90.0,
 		"eye_height": 0.0,
-		"porta_udp": 4243
+		"porta_udp": 4243,
+		"porta_video": 4244,
+		"jpeg_largura": 1600,
+		"jpeg_qualidade": 0.75
 	}
 }
