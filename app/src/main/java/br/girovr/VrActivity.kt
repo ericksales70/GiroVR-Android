@@ -161,7 +161,10 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
         val w = width.toFloat(); val h = height.toFloat()
         canvas.drawColor(Color.BLACK)
         val e = prefs.escala / 100f
-        if (prefs.modoVr) {
+        if (conexao?.sbs == true) {
+            // imagem do SteamVR: já vem com um olho em cada metade, ocupa a tela inteira
+            olho(canvas, w / 2f, h / 2f, w, h, 0f, w)
+        } else if (prefs.modoVr) {
             val meia = w / 2f
             val sep = prefs.separacao / 200f * meia
             olho(canvas, meia / 2f - sep, h / 2f, meia * e, h * e, 0f, meia)
