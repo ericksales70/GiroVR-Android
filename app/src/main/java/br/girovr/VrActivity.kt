@@ -165,7 +165,10 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
         canvas.drawColor(Color.BLACK)
         val e = prefs.escala / 100f
         val img = imagem
-        if (conexao?.sbs == true && img != null) {
+        if (conexao?.sbs == true && img != null && !prefs.modoVr) {
+            // "Tela única" no modo SteamVR: mostra a imagem crua do PC, inteira, sem dividir
+            olho(canvas, w / 2f, h / 2f, w * e, h * e, 0f, w)
+        } else if (conexao?.sbs == true && img != null) {
             // imagem do SteamVR: um olho em cada metade. Cada metade vai para o centro
             // da sua lente, com o tamanho e a distância ajustáveis no app.
             val meia = w / 2f
