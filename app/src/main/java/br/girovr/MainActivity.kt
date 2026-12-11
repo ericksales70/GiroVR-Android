@@ -162,6 +162,7 @@ class MainActivity : Activity() {
             "• Volume +: recentraliza (ou dois toques na tela, ou View + Menu no controle por 1 s).\n" +
             "• Volume −: pausa/retoma a cabeça (útil para pilotar a nave).\n" +
             "• Sair: botão voltar.\n" +
+            "• Com o PC no modo SteamVR: \"VR box\" põe cada olho na sua lente; \"Tela única\" mostra a imagem do PC inteira, como chega.\n" +
             "• No PC, deixe o jogo em janela sem bordas (tela cheia exclusiva pode ficar preta).",
             13f, corCinza).apply { setPadding(0, dp(14), 0, 0); setLineSpacing(0f, 1.25f) })
     }
