@@ -22,6 +22,7 @@ class VrActivity : Activity() {
     private lateinit var tela: TelaVr
     private var cabeca: Cabeca? = null
     private var conexao: Conexao? = null
+    private var pausado = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,6 +60,7 @@ class VrActivity : Activity() {
             aoMudarEstado = { ok -> tela.conectado = ok; tela.postInvalidate() },
             aoReceberImagem = { bmp -> tela.novaImagem(bmp) })
         c.querVideo = true
+        c.pausadoInicial = pausado
         conexao = c
         tela.conexao = c
         c.abrir()
@@ -79,10 +81,20 @@ class VrActivity : Activity() {
         tela.aviso("Centralizado")
     }
 
-    // Botões de volume recentralizam (dá para apertar com o celular dentro do óculos)
+    private fun alternarPausa() {
+        pausado = !pausado
+        conexao?.pausar(pausado)
+        tela.pausado = pausado
+        tela.aviso(if (pausado) "Cabeça pausada" else "Cabeça ativa")
+    }
+
+    // Volume + recentraliza, volume - pausa/retoma a cabeça (dá para apertar com o celular no óculos)
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) recentralizar()
+        val k = event.keyCode
+        if (k == KeyEvent.KEYCODE_VOLUME_UP || k == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                if (k == KeyEvent.KEYCODE_VOLUME_UP) recentralizar() else alternarPausa()
+            }
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -94,6 +106,7 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
 
     @Volatile private var imagem: Bitmap? = null
     @Volatile var conectado = false
+    var pausado = false
     var conexao: Conexao? = null
 
     private var quadros = 0
@@ -176,6 +189,10 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
         if (prefs.mostrarFps) {
             pintaTxt.color = Color.argb(190, 255, 255, 255)
             c.drawText("${fps.toInt()} fps", cx, height * 0.12f, pintaTxt)
+        }
+        if (pausado) {
+            pintaTxt.color = Color.argb(200, 242, 163, 58)
+            c.drawText("⏸", rx + rw * 0.12f, height * 0.12f, pintaTxt)
         }
         if (SystemClock.uptimeMillis() < avisoAte) {
             pintaTxt.color = Color.rgb(242, 163, 58)
