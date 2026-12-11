@@ -175,8 +175,15 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
             val sep = prefs.separacao / 200f * meia
             fonteEsq.set(0, 0, img.width / 2, img.height)
             fonteDir.set(img.width / 2, 0, img.width, img.height)
-            olho(canvas, meia / 2f - sep, h / 2f, meia * e, h * e, 0f, meia, fonteEsq)
-            olho(canvas, meia + meia / 2f + sep, h / 2f, meia * e, h * e, meia, meia, fonteDir)
+            if (prefs.olho960) {
+                // cada olho num quadro fixo de 960x540 pixels, centrado na sua metade
+                val lw = min(960f * e, meia); val lh = min(540f * e, h)
+                quadroFixo(canvas, meia / 2f - sep, h / 2f, lw, lh, 0f, meia, fonteEsq)
+                quadroFixo(canvas, meia + meia / 2f + sep, h / 2f, lw, lh, meia, meia, fonteDir)
+            } else {
+                olho(canvas, meia / 2f - sep, h / 2f, meia * e, h * e, 0f, meia, fonteEsq)
+                olho(canvas, meia + meia / 2f + sep, h / 2f, meia * e, h * e, meia, meia, fonteDir)
+            }
             canvas.drawRect(meia - 1f, 0f, meia + 1f, h, pintaDivisor)
         } else if (prefs.modoVr) {
             val meia = w / 2f
@@ -189,12 +196,24 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
         }
     }
 
+    /** Desenha a parte "fonte" da imagem esticada exatamente num quadro lw x lh. */
+    private fun quadroFixo(c: Canvas, cx: Float, cy: Float, lw: Float, lh: Float, rx: Float, rw: Float, fonte: Rect) {
+        val img = imagem ?: return
+        if (img.isRecycled) return
+        c.save()
+        c.clipRect(rx, 0f, rx + rw, height.toFloat())
+        destino.set(cx - lw / 2f, cy - lh / 2f, cx + lw / 2f, cy + lh / 2f)
+        c.drawBitmap(img, fonte, destino, pintaImg)
+        c.restore()
+        olho(c, cx, cy, 0f, 0f, rx, rw, fonte, soTexto = true)
+    }
+
     private fun olho(c: Canvas, cx: Float, cy: Float, maxW: Float, maxH: Float, rx: Float, rw: Float,
-                     fonte: Rect? = null) {
+                     fonte: Rect? = null, soTexto: Boolean = false) {
         c.save()
         c.clipRect(rx, 0f, rx + rw, height.toFloat())
         val img = imagem
-        if (img != null && !img.isRecycled) {
+        if (!soTexto && img != null && !img.isRecycled) {
             val fw = (fonte?.width() ?: img.width).toFloat()
             val fh = (fonte?.height() ?: img.height).toFloat()
             val s = min(maxW / fw, maxH / fh)
