@@ -1,0 +1,45 @@
+name: Gerar APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Montar o APK
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Renomear
+        run: cp app/build/outputs/apk/debug/app-debug.apk GiroVR.apk
+
+      - name: Guardar como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: GiroVR-apk
+          path: GiroVR.apk
+
+      - name: Publicar na página de Releases (link fixo para baixar no celular)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ultima --yes --cleanup-tag || true
+          gh release create ultima GiroVR.apk --title "Giro VR (última versão)" --notes "APK gerado automaticamente a partir do commit ${GITHUB_SHA::7}." --latest
