@@ -159,7 +159,8 @@ class MainActivity : Activity() {
         col.addView(btnComecar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply { topMargin = dp(6) })
 
         col.addView(texto(
-            "• Recentralizar: botão de volume, dois toques na tela, ou segure View + Menu no controle por 1 s.\n" +
+            "• Volume +: recentraliza (ou dois toques na tela, ou View + Menu no controle por 1 s).\n" +
+            "• Volume −: pausa/retoma a cabeça (útil para pilotar a nave).\n" +
             "• Sair: botão voltar.\n" +
             "• No PC, deixe o jogo em janela sem bordas (tela cheia exclusiva pode ficar preta).",
             13f, corCinza).apply { setPadding(0, dp(14), 0, 0); setLineSpacing(0f, 1.25f) })
