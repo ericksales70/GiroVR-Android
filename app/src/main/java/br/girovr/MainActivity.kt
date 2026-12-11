@@ -44,6 +44,10 @@ class Prefs(ctx: Context) {
     var mostrarFps: Boolean
         get() = sp.getBoolean("fps", false)
         set(v) = sp.edit().putBoolean("fps", v).apply()
+    /** SteamVR + VR box: cada olho desenhado num quadro fixo de 960x540 pixels */
+    var olho960: Boolean
+        get() = sp.getBoolean("olho960", true)
+        set(v) = sp.edit().putBoolean("olho960", v).apply()
 }
 
 class MainActivity : Activity() {
@@ -152,6 +156,12 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, c -> prefs.mostrarFps = c }
         }
         cardTela.addView(chkFps)
+        val chk960 = CheckBox(this).apply {
+            text = "SteamVR: cada olho em 960×540 pixels"; setTextColor(corTexto); isChecked = prefs.olho960
+            buttonTintList = android.content.res.ColorStateList.valueOf(corLaranja)
+            setOnCheckedChangeListener { _, c -> prefs.olho960 = c }
+        }
+        cardTela.addView(chk960)
         col.addView(cardTela)
 
         // --- começar ---
