@@ -167,6 +167,7 @@ public:
 		VRProperties()->SetBoolProperty( c, Prop_HasCameraComponent_Bool, false );
 		VRProperties()->SetBoolProperty( c, Prop_HasDriverDirectModeComponent_Bool, false );
 		VRProperties()->SetBoolProperty( c, Prop_HasVirtualDisplayComponent_Bool, false );
+		VRProperties()->SetBoolProperty( c, Prop_ContainsProximitySensor_Bool, false );
 
 		ativo = true;
 		threadPose = std::thread( [ this ]() {
@@ -323,7 +324,8 @@ public:
 		}
 	}
 
-	bool ShouldBlockStandbyMode() override { return false; }
+	// o celular não tem sensor de presença: nunca deixar o SteamVR entrar em espera
+	bool ShouldBlockStandbyMode() override { return true; }
 	void EnterStandby() override {}
 	void LeaveStandby() override {}
 };
