@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Bundle
 import android.os.SystemClock
@@ -119,6 +120,8 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
     private val pintaTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textAlign = Paint.Align.CENTER }
     private val pintaDivisor = Paint().apply { color = Color.rgb(17, 17, 17) }
     private val destino = RectF()
+    private val fonteEsq = Rect()
+    private val fonteDir = Rect()
 
     private val gestos = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
@@ -161,9 +164,17 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
         val w = width.toFloat(); val h = height.toFloat()
         canvas.drawColor(Color.BLACK)
         val e = prefs.escala / 100f
-        if (conexao?.sbs == true) {
-            // imagem do SteamVR: já vem com um olho em cada metade, ocupa a tela inteira
-            olho(canvas, w / 2f, h / 2f, w, h, 0f, w)
+        val img = imagem
+        if (conexao?.sbs == true && img != null) {
+            // imagem do SteamVR: um olho em cada metade. Cada metade vai para o centro
+            // da sua lente, com o tamanho e a distância ajustáveis no app.
+            val meia = w / 2f
+            val sep = prefs.separacao / 200f * meia
+            fonteEsq.set(0, 0, img.width / 2, img.height)
+            fonteDir.set(img.width / 2, 0, img.width, img.height)
+            olho(canvas, meia / 2f - sep, h / 2f, meia * e, h * e, 0f, meia, fonteEsq)
+            olho(canvas, meia + meia / 2f + sep, h / 2f, meia * e, h * e, meia, meia, fonteDir)
+            canvas.drawRect(meia - 1f, 0f, meia + 1f, h, pintaDivisor)
         } else if (prefs.modoVr) {
             val meia = w / 2f
             val sep = prefs.separacao / 200f * meia
@@ -175,15 +186,18 @@ class TelaVr(ctx: Context, private val prefs: Prefs, private val aoRecentralizar
         }
     }
 
-    private fun olho(c: Canvas, cx: Float, cy: Float, maxW: Float, maxH: Float, rx: Float, rw: Float) {
+    private fun olho(c: Canvas, cx: Float, cy: Float, maxW: Float, maxH: Float, rx: Float, rw: Float,
+                     fonte: Rect? = null) {
         c.save()
         c.clipRect(rx, 0f, rx + rw, height.toFloat())
         val img = imagem
         if (img != null && !img.isRecycled) {
-            val s = min(maxW / img.width, maxH / img.height)
-            val iw = img.width * s; val ih = img.height * s
+            val fw = (fonte?.width() ?: img.width).toFloat()
+            val fh = (fonte?.height() ?: img.height).toFloat()
+            val s = min(maxW / fw, maxH / fh)
+            val iw = fw * s; val ih = fh * s
             destino.set(cx - iw / 2f, cy - ih / 2f, cx + iw / 2f, cy + ih / 2f)
-            c.drawBitmap(img, null, destino, pintaImg)
+            c.drawBitmap(img, fonte, destino, pintaImg)
         }
         pintaTxt.textSize = height * 0.04f
         pintaTxt.color = Color.WHITE
