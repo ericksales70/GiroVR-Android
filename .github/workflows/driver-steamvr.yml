@@ -22,7 +22,7 @@ jobs:
 
       - name: Compilar driver_girovr.dll
         shell: cmd
-        run: cl /nologo /LD /EHsc /O2 /std:c++17 /MT /utf-8 /I openvr\headers steamvr\driver_girovr.cpp ws2_32.lib /Fe:driver_girovr.dll
+        run: cl /nologo /LD /EHsc /O2 /std:c++17 /MT /utf-8 /I openvr\headers steamvr\driver_girovr.cpp ws2_32.lib d3d11.lib dxgi.lib windowscodecs.lib ole32.lib oleaut32.lib /Fe:driver_girovr.dll
 
       - name: Montar pasta do driver
         shell: pwsh
