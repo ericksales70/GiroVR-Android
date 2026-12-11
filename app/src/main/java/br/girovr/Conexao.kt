@@ -83,6 +83,7 @@ class Conexao(
         private set
     @Volatile private var ativa = true
     @Volatile var querVideo = false
+    @Volatile var pausadoInicial = false
     @Volatile var ultimoQuadro = 0L
         private set
 
@@ -97,6 +98,7 @@ class Conexao(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 conectado = true
                 principal.post { aoMudarEstado(true) }
+                if (pausadoInicial) webSocket.send("p1")
                 if (querVideo) pedirQuadros()
             }
 
@@ -154,6 +156,11 @@ class Conexao(
         val w = ws ?: return
         if (!conectado || w.queueSize() > 2048) return
         w.send(String.format(Locale.US, "o %.2f %.2f %.2f", yaw, pitch, roll))
+    }
+
+    fun pausar(sim: Boolean) {
+        pausadoInicial = sim
+        ws?.send(if (sim) "p1" else "p0")
     }
 
     fun recentralizar() {
