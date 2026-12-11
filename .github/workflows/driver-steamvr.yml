@@ -1,0 +1,42 @@
+name: Gerar driver SteamVR
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ "steamvr/**", ".github/workflows/driver-steamvr.yml" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  driver:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Baixar cabecalhos do OpenVR
+        run: git clone --depth 1 https://github.com/ValveSoftware/openvr.git openvr
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compilar driver_girovr.dll
+        shell: cmd
+        run: cl /nologo /LD /EHsc /O2 /std:c++17 /MT /utf-8 /I openvr\headers steamvr\driver_girovr.cpp ws2_32.lib /Fe:driver_girovr.dll
+
+      - name: Montar pasta do driver
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force girovr\bin\win64 | Out-Null
+          Copy-Item driver_girovr.dll girovr\bin\win64\
+          Copy-Item steamvr\girovr\driver.vrdrivermanifest girovr\
+          Copy-Item -Recurse steamvr\girovr\resources girovr\
+          Compress-Archive -Path girovr -DestinationPath girovr-driver.zip
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release delete driver --yes --cleanup-tag || true
+          gh release create driver girovr-driver.zip --title "Giro VR - driver SteamVR" --latest=false --notes "Driver gerado a partir do commit ${GITHUB_SHA::7}."
