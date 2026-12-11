@@ -1,23 +1,32 @@
 // Giro VR - driver SteamVR
 // Cria um óculos (HMD) virtual cuja orientação vem do giroscópio do celular,
 // recebida por UDP do servidor do Giro VR (6 doubles: x, y, z, yaw, pitch, roll em graus).
-// A imagem do óculos é desenhada pelo SteamVR numa janela do desktop (lado a lado,
-// um olho em cada metade); o servidor do Giro VR captura essa janela e manda ao celular.
+// Modo "tela virtual": o SteamVR entrega cada quadro pronto (os dois olhos lado a lado)
+// direto ao driver (IVRVirtualDisplay). O driver converte em JPEG e entrega ao servidor
+// do Giro VR por TCP local (127.0.0.1:4244), que repassa ao celular. Sem janela no monitor.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wincodec.h>
+#include <objidl.h>
 
 #include <openvr_driver.h>
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 using namespace vr;
 
@@ -69,7 +78,7 @@ static HmdQuaternion_t mult( const HmdQuaternion_t &a, const HmdQuaternion_t &b 
 }
 
 // ---------------------------------------------------------------------------
-// Tela do óculos: janela no desktop, dois olhos lado a lado, sem distorção
+// Tela do óculos (virtual): dois olhos lado a lado, sem distorção
 // ---------------------------------------------------------------------------
 class TelaGiro : public IVRDisplayComponent
 {
@@ -86,7 +95,7 @@ public:
 		*pnWidth = janelaL;
 		*pnHeight = janelaA;
 	}
-	bool IsDisplayOnDesktop() override { return true; }
+	bool IsDisplayOnDesktop() override { return false; }
 	bool IsDisplayRealDisplay() override { return false; }
 	void GetRecommendedRenderTargetSize( uint32_t *pnWidth, uint32_t *pnHeight ) override
 	{
@@ -118,12 +127,305 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// Tela virtual: recebe o quadro do SteamVR, vira JPEG e manda por TCP local
+// ---------------------------------------------------------------------------
+class TelaVirtualGiro : public IVRVirtualDisplay
+{
+public:
+	// configuração
+	int portaVideo = 4244;
+	int larguraJpeg = 1600;
+	float qualidadeJpeg = 0.75f;
+
+	// D3D11
+	ID3D11Device *dev = nullptr;
+	ID3D11DeviceContext *ctx = nullptr;
+	ID3D11Texture2D *copia = nullptr;
+	UINT copiaL = 0, copiaA = 0;
+	DXGI_FORMAT copiaFmt = DXGI_FORMAT_UNKNOWN;
+	std::map< uint64_t, ID3D11Texture2D * > texturas;
+
+	// quadro em memória para o codificador
+	std::mutex m;
+	std::condition_variable cv;
+	std::vector< uint8_t > pixels;
+	UINT pixL = 0, pixA = 0;
+	bool pixBgra = false;
+	bool quadroNovo = false;
+	std::atomic< bool > codificando{ false };
+
+	// rede
+	std::atomic< bool > rodando{ false };
+	std::atomic< SOCKET > cliente{ INVALID_SOCKET };
+	SOCKET escuta = INVALID_SOCKET;
+	std::thread threadRede, threadJpeg;
+
+	// sincronismo (60 Hz)
+	std::chrono::steady_clock::time_point inicio = std::chrono::steady_clock::now();
+	const double periodo = 1.0 / 60.0;
+
+	void iniciar()
+	{
+		rodando = true;
+		threadRede = std::thread( [ this ]() { lacoRede(); } );
+		threadJpeg = std::thread( [ this ]() { lacoJpeg(); } );
+	}
+
+	void parar()
+	{
+		rodando = false;
+		cv.notify_all();
+		if ( escuta != INVALID_SOCKET ) { closesocket( escuta ); escuta = INVALID_SOCKET; }
+		SOCKET c = cliente.exchange( INVALID_SOCKET );
+		if ( c != INVALID_SOCKET ) closesocket( c );
+		if ( threadRede.joinable() ) threadRede.join();
+		if ( threadJpeg.joinable() ) threadJpeg.join();
+		for ( auto &t : texturas ) if ( t.second ) t.second->Release();
+		texturas.clear();
+		if ( copia ) { copia->Release(); copia = nullptr; }
+		if ( ctx ) { ctx->Release(); ctx = nullptr; }
+		if ( dev ) { dev->Release(); dev = nullptr; }
+	}
+
+	void lacoRede()
+	{
+		escuta = socket( AF_INET, SOCK_STREAM, IPPROTO_TCP );
+		if ( escuta == INVALID_SOCKET ) return;
+		BOOL sim = TRUE;
+		setsockopt( escuta, SOL_SOCKET, SO_REUSEADDR, (const char *)&sim, sizeof( sim ) );
+		sockaddr_in end{};
+		end.sin_family = AF_INET;
+		end.sin_port = htons( (u_short)portaVideo );
+		end.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+		if ( bind( escuta, (sockaddr *)&end, sizeof( end ) ) != 0 || listen( escuta, 1 ) != 0 )
+		{
+			registrar( "[girovr] porta de video ocupada" );
+			return;
+		}
+		registrar( "[girovr] aguardando o servidor do Giro VR na porta de video" );
+		while ( rodando )
+		{
+			SOCKET c = accept( escuta, nullptr, nullptr );
+			if ( c == INVALID_SOCKET ) continue;
+			BOOL nd = TRUE;
+			setsockopt( c, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof( nd ) );
+			SOCKET velho = cliente.exchange( c );
+			if ( velho != INVALID_SOCKET ) closesocket( velho );
+			registrar( "[girovr] servidor do Giro VR conectado" );
+		}
+	}
+
+	bool enviarTudo( SOCKET c, const char *d, int n )
+	{
+		while ( n > 0 )
+		{
+			int e = send( c, d, n, 0 );
+			if ( e <= 0 ) return false;
+			d += e; n -= e;
+		}
+		return true;
+	}
+
+	// ---------- IVRVirtualDisplay ----------
+	void Present( const PresentInfo_t *info, uint32_t ) override
+	{
+		if ( cliente.load() == INVALID_SOCKET || codificando.load() ) return; // ninguém vendo, ou ainda codificando
+		if ( !dev )
+		{
+			D3D_FEATURE_LEVEL nivel;
+			if ( FAILED( D3D11CreateDevice( nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+					 D3D11_SDK_VERSION, &dev, &nivel, &ctx ) ) )
+			{
+				registrar( "[girovr] falha ao criar D3D11" );
+				dev = nullptr; ctx = nullptr;
+				return;
+			}
+		}
+		ID3D11Texture2D *tex = nullptr;
+		auto it = texturas.find( info->backbufferTextureHandle );
+		if ( it != texturas.end() ) tex = it->second;
+		else
+		{
+			if ( FAILED( dev->OpenSharedResource( (HANDLE)(uintptr_t)info->backbufferTextureHandle,
+					 __uuidof( ID3D11Texture2D ), (void **)&tex ) ) )
+				return;
+			texturas[ info->backbufferTextureHandle ] = tex;
+		}
+		D3D11_TEXTURE2D_DESC d;
+		tex->GetDesc( &d );
+		bool bgra;
+		switch ( d.Format )
+		{
+		case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+			bgra = false; break;
+		case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+		case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+			bgra = true; break;
+		default:
+		{
+			static bool avisou = false;
+			if ( !avisou ) { avisou = true; char b[ 96 ]; snprintf( b, sizeof b, "[girovr] formato de imagem nao suportado: %d", (int)d.Format ); registrar( b ); }
+			return;
+		}
+		}
+		if ( !copia || copiaL != d.Width || copiaA != d.Height || copiaFmt != d.Format )
+		{
+			if ( copia ) { copia->Release(); copia = nullptr; }
+			D3D11_TEXTURE2D_DESC c = d;
+			c.MipLevels = 1; c.ArraySize = 1; c.SampleDesc.Count = 1; c.SampleDesc.Quality = 0;
+			c.Usage = D3D11_USAGE_STAGING; c.BindFlags = 0; c.CPUAccessFlags = D3D11_CPU_ACCESS_READ; c.MiscFlags = 0;
+			if ( FAILED( dev->CreateTexture2D( &c, nullptr, &copia ) ) ) { copia = nullptr; return; }
+			copiaL = d.Width; copiaA = d.Height; copiaFmt = d.Format;
+		}
+		IDXGIKeyedMutex *km = nullptr;
+		if ( SUCCEEDED( tex->QueryInterface( __uuidof( IDXGIKeyedMutex ), (void **)&km ) ) )
+		{
+			if ( km->AcquireSync( 0, 10 ) != S_OK ) { km->Release(); return; }
+		}
+		ctx->CopySubresourceRegion( copia, 0, 0, 0, 0, tex, 0, nullptr );
+		if ( km ) { km->ReleaseSync( 0 ); km->Release(); }
+
+		D3D11_MAPPED_SUBRESOURCE map;
+		if ( FAILED( ctx->Map( copia, 0, D3D11_MAP_READ, 0, &map ) ) ) return;
+		{
+			std::lock_guard< std::mutex > l( m );
+			pixL = d.Width; pixA = d.Height; pixBgra = bgra;
+			pixels.resize( (size_t)pixL * pixA * 4 );
+			for ( UINT y = 0; y < pixA; y++ )
+				std::memcpy( &pixels[ (size_t)y * pixL * 4 ], (const uint8_t *)map.pData + (size_t)y * map.RowPitch, (size_t)pixL * 4 );
+			quadroNovo = true;
+			codificando = true;
+		}
+		ctx->Unmap( copia, 0 );
+		cv.notify_one();
+	}
+
+	void WaitForPresent() override
+	{
+		// espera o próximo "vsync" virtual de 60 Hz
+		using namespace std::chrono;
+		double t = duration< double >( steady_clock::now() - inicio ).count();
+		double prox = ( std::floor( t / periodo ) + 1.0 ) * periodo;
+		std::this_thread::sleep_for( duration< double >( prox - t ) );
+	}
+
+	bool GetTimeSinceLastVsync( float *pfSecondsSinceLastVsync, uint64_t *pulFrameCounter ) override
+	{
+		using namespace std::chrono;
+		double t = duration< double >( steady_clock::now() - inicio ).count();
+		uint64_t n = (uint64_t)( t / periodo );
+		*pfSecondsSinceLastVsync = (float)( t - n * periodo );
+		*pulFrameCounter = n;
+		return true;
+	}
+
+	// ---------- JPEG (Windows Imaging Component) ----------
+	void lacoJpeg()
+	{
+		CoInitializeEx( nullptr, COINIT_MULTITHREADED );
+		IWICImagingFactory *wic = nullptr;
+		if ( FAILED( CoCreateInstance( CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+				 IID_PPV_ARGS( &wic ) ) ) )
+		{
+			registrar( "[girovr] falha ao iniciar o codificador JPEG" );
+			CoUninitialize();
+			return;
+		}
+		std::vector< uint8_t > local;
+		UINT qL = 0, qA = 0; bool bgra = false;
+		while ( rodando )
+		{
+			{
+				std::unique_lock< std::mutex > l( m );
+				cv.wait( l, [ this ]() { return quadroNovo || !rodando; } );
+				if ( !rodando ) break;
+				local.swap( pixels );
+				qL = pixL; qA = pixA; bgra = pixBgra;
+				quadroNovo = false;
+			}
+			std::vector< uint8_t > jpg;
+			if ( codificar( wic, local.data(), qL, qA, bgra, jpg ) )
+			{
+				SOCKET c = cliente.load();
+				if ( c != INVALID_SOCKET )
+				{
+					uint32_t n = (uint32_t)jpg.size();
+					if ( !enviarTudo( c, (const char *)&n, 4 ) || !enviarTudo( c, (const char *)jpg.data(), (int)n ) )
+					{
+						SOCKET esperado = c;
+						if ( cliente.compare_exchange_strong( esperado, INVALID_SOCKET ) ) closesocket( c );
+					}
+				}
+			}
+			codificando = false;
+		}
+		wic->Release();
+		CoUninitialize();
+	}
+
+	bool codificar( IWICImagingFactory *wic, uint8_t *dados, UINT larg, UINT alt, bool bgra, std::vector< uint8_t > &saida )
+	{
+		bool ok = false;
+		IWICBitmap *bmp = nullptr; IWICBitmapScaler *esc = nullptr; IWICFormatConverter *conv = nullptr;
+		IStream *st = nullptr; IWICBitmapEncoder *enc = nullptr; IWICBitmapFrameEncode *fr = nullptr; IPropertyBag2 *props = nullptr;
+		UINT oL = larg, oA = alt;
+		if ( larguraJpeg > 0 && (UINT)larguraJpeg < larg ) { oL = (UINT)larguraJpeg; oA = (UINT)( (double)alt * oL / larg + 0.5 ); }
+		WICPixelFormatGUID f24 = GUID_WICPixelFormat24bppBGR;
+		do
+		{
+			if ( FAILED( wic->CreateBitmapFromMemory( larg, alt, bgra ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat32bppRGBA,
+					 larg * 4, larg * alt * 4, dados, &bmp ) ) ) break;
+			if ( FAILED( wic->CreateBitmapScaler( &esc ) ) ) break;
+			if ( FAILED( esc->Initialize( bmp, oL, oA, WICBitmapInterpolationModeLinear ) ) ) break;
+			if ( FAILED( wic->CreateFormatConverter( &conv ) ) ) break;
+			if ( FAILED( conv->Initialize( esc, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0.0,
+					 WICBitmapPaletteTypeCustom ) ) ) break;
+			if ( FAILED( CreateStreamOnHGlobal( nullptr, TRUE, &st ) ) ) break;
+			if ( FAILED( wic->CreateEncoder( GUID_ContainerFormatJpeg, nullptr, &enc ) ) ) break;
+			if ( FAILED( enc->Initialize( st, WICBitmapEncoderNoCache ) ) ) break;
+			if ( FAILED( enc->CreateNewFrame( &fr, &props ) ) ) break;
+			if ( props )
+			{
+				PROPBAG2 opt{};
+				opt.pstrName = const_cast< LPOLESTR >( L"ImageQuality" );
+				VARIANT v; VariantInit( &v ); v.vt = VT_R4; v.fltVal = qualidadeJpeg;
+				props->Write( 1, &opt, &v );
+			}
+			if ( FAILED( fr->Initialize( props ) ) ) break;
+			if ( FAILED( fr->SetSize( oL, oA ) ) ) break;
+			if ( FAILED( fr->SetPixelFormat( &f24 ) ) ) break;
+			if ( FAILED( fr->WriteSource( conv, nullptr ) ) ) break;
+			if ( FAILED( fr->Commit() ) ) break;
+			if ( FAILED( enc->Commit() ) ) break;
+			STATSTG stat{};
+			if ( FAILED( st->Stat( &stat, STATFLAG_NONAME ) ) ) break;
+			LARGE_INTEGER zero{};
+			st->Seek( zero, STREAM_SEEK_SET, nullptr );
+			saida.resize( (size_t)stat.cbSize.QuadPart );
+			ULONG lidos = 0;
+			if ( FAILED( st->Read( saida.data(), (ULONG)saida.size(), &lidos ) ) ) break;
+			saida.resize( lidos );
+			ok = lidos > 0;
+		} while ( false );
+		if ( props ) props->Release();
+		if ( fr ) fr->Release();
+		if ( enc ) enc->Release();
+		if ( st ) st->Release();
+		if ( conv ) conv->Release();
+		if ( esc ) esc->Release();
+		if ( bmp ) bmp->Release();
+		return ok;
+	}
+};
+
+// ---------------------------------------------------------------------------
 // O óculos
 // ---------------------------------------------------------------------------
 class OculosGiro : public ITrackedDeviceServerDriver
 {
 public:
 	TelaGiro tela;
+	TelaVirtualGiro telaVirtual;
 	uint32_t indice = k_unTrackedDeviceIndexInvalid;
 	std::atomic< bool > ativo{ false };
 	std::thread threadPose;
@@ -140,6 +442,12 @@ public:
 		int32_t ra = s->GetInt32( kSecao, "render_height" );
 		float fov = s->GetFloat( kSecao, "fov_horizontal" );
 		alturaOlhos = s->GetFloat( kSecao, "eye_height" );
+		int pv = s->GetInt32( kSecao, "porta_video" );
+		int lj = s->GetInt32( kSecao, "jpeg_largura" );
+		float qj = s->GetFloat( kSecao, "jpeg_qualidade" );
+		if ( pv > 0 ) telaVirtual.portaVideo = pv;
+		if ( lj > 0 ) telaVirtual.larguraJpeg = lj;
+		if ( qj > 0.05f && qj <= 1.0f ) telaVirtual.qualidadeJpeg = qj;
 		if ( l > 0 ) tela.janelaL = (uint32_t)l;
 		if ( a > 0 ) tela.janelaA = (uint32_t)a;
 		if ( rl > 0 ) tela.renderL = (uint32_t)rl;
@@ -162,13 +470,14 @@ public:
 		VRProperties()->SetFloatProperty( c, Prop_UserHeadToEyeDepthMeters_Float, 0.0f );
 		VRProperties()->SetFloatProperty( c, Prop_SecondsFromVsyncToPhotons_Float, 0.011f );
 		VRProperties()->SetBoolProperty( c, Prop_IsOnDesktop_Bool, false );
-		VRProperties()->SetBoolProperty( c, Prop_DisplayDebugMode_Bool, true );
+
 		VRProperties()->SetBoolProperty( c, Prop_HasDisplayComponent_Bool, true );
 		VRProperties()->SetBoolProperty( c, Prop_HasCameraComponent_Bool, false );
 		VRProperties()->SetBoolProperty( c, Prop_HasDriverDirectModeComponent_Bool, false );
-		VRProperties()->SetBoolProperty( c, Prop_HasVirtualDisplayComponent_Bool, false );
+		VRProperties()->SetBoolProperty( c, Prop_HasVirtualDisplayComponent_Bool, true );
 		VRProperties()->SetBoolProperty( c, Prop_ContainsProximitySensor_Bool, false );
 
+		telaVirtual.iniciar();
 		ativo = true;
 		threadPose = std::thread( [ this ]() {
 			while ( ativo )
@@ -185,6 +494,7 @@ public:
 	{
 		if ( ativo.exchange( false ) && threadPose.joinable() )
 			threadPose.join();
+		telaVirtual.parar();
 		indice = k_unTrackedDeviceIndexInvalid;
 	}
 
@@ -194,6 +504,8 @@ public:
 	{
 		if ( std::strcmp( nome, IVRDisplayComponent_Version ) == 0 )
 			return &tela;
+		if ( std::strcmp( nome, IVRVirtualDisplay_Version ) == 0 )
+			return &telaVirtual;
 		return nullptr;
 	}
 
