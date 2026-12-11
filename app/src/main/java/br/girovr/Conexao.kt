@@ -84,6 +84,8 @@ class Conexao(
     @Volatile private var ativa = true
     @Volatile var querVideo = false
     @Volatile var pausadoInicial = false
+    /** true quando o PC manda a imagem do SteamVR já com os dois olhos lado a lado */
+    @Volatile var sbs = false
     @Volatile var ultimoQuadro = 0L
         private set
 
@@ -109,7 +111,9 @@ class Conexao(
                 if (bmp != null) aoReceberImagem?.invoke(bmp)
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {}
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.contains("\"tipo\": \"ola\"")) sbs = text.contains("\"sbs\": true")
+            }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
