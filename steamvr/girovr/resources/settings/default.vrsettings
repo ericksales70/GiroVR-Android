@@ -13,8 +13,10 @@
 		"porta_video": 4244,
 		"jpeg_largura": 1600,
 		"jpeg_qualidade": 0.75,
-		"mao_virtual": true,
+		"mao_virtual": false,
 		"mao_sempre": false,
-		"mao_inclinacao": 0.0
+		"mao_inclinacao": 0.0,
+		"controle_virtual": true,
+		"controle_inclinacao": 0.0
 	}
 }
