@@ -583,9 +583,26 @@ public:
 // menus do jogo; o gatilho dela é o botão A do controle do Xbox.
 // Finge ser um controle do Vive para o jogo usar os comandos padrão dele.
 // ---------------------------------------------------------------------------
+// analógico do XInput com zona morta circular, saída de -1 a 1
+static void analogicoGiro( int16_t ix, int16_t iy, float &x, float &y )
+{
+	float fx = ix / 32767.0f, fy = iy / 32767.0f;
+	float m = std::sqrt( fx * fx + fy * fy );
+	const float zona = 0.24f;
+	if ( m < zona ) { x = 0; y = 0; return; }
+	float k = ( ( m - zona ) / ( 1.0f - zona ) ) / m;
+	x = fx * k; y = fy * k;
+	if ( x > 1 ) x = 1;
+	if ( x < -1 ) x = -1;
+	if ( y > 1 ) y = 1;
+	if ( y < -1 ) y = -1;
+}
+
 class MaoGiro : public ITrackedDeviceServerDriver
 {
 public:
+	// desvio da mira feito pelo analógico esquerdo enquanto o ponteiro está ligado (graus)
+	std::atomic< double > desvioYaw{ 0.0 }, desvioPitch{ 0.0 };
 	uint32_t indice = k_unTrackedDeviceIndexInvalid;
 	std::atomic< bool > ativo{ false };
 	std::thread threadMao;
@@ -624,10 +641,31 @@ public:
 
 		ativo = true;
 		threadMao = std::thread( [ this ]() {
-			bool ultimoA = false, ultimoLigado = false, primeiro = true;
+			bool ultimoA = false, ultimoLigado = false, primeiro = true, apontavaAntes = false;
 			while ( ativo )
 			{
 				uint32_t f = g_maoFlags.load();
+				bool apontando = ( f & 2 ) != 0;
+				if ( apontando && !apontavaAntes ) { desvioYaw = 0.0; desvioPitch = 0.0; } // começa no centro do olhar
+				apontavaAntes = apontando;
+				if ( apontando )
+				{
+					// analógico esquerdo move a mira (70 graus por segundo no máximo)
+					int16_t lx, ly;
+					{
+						std::lock_guard< std::mutex > l( g_pad.m );
+						lx = g_pad.lx; ly = g_pad.ly;
+					}
+					float x, y;
+					analogicoGiro( lx, ly, x, y );
+					const double dt = 0.008, vel = 70.0;
+					double ny = desvioYaw + x * vel * dt, np = desvioPitch + y * vel * dt;
+					if ( ny > 60 ) ny = 60;
+					if ( ny < -60 ) ny = -60;
+					if ( np > 45 ) np = 45;
+					if ( np < -45 ) np = -45;
+					desvioYaw = ny; desvioPitch = np;
+				}
 				bool ligado = sempre || ( f & 2 ) != 0;
 				bool a = ( f & 2 ) != 0 && ( f & 1 ) != 0; // A só clica com o ponteiro ligado
 				if ( a != ultimoA || primeiro )
@@ -690,7 +728,7 @@ public:
 		DriverPose_t p{};
 		p.qWorldFromDriverRotation.w = 1;
 		p.qDriverFromHeadRotation.w = 1;
-		p.qRotation = mult( qCab, eixoAngulo( 1, 0, 0, ajuste ) );
+		p.qRotation = mult( mult( qCab, eixoAngulo( 0, 1, 0, -desvioYaw.load() ) ), eixoAngulo( 1, 0, 0, ajuste + desvioPitch.load() ) );
 		double o[ 3 ];
 		girar( qCab, off, o );
 		p.vecPosition[ 0 ] = o[ 0 ];
