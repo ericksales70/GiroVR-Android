@@ -12,6 +12,9 @@
 		"porta_udp": 4243,
 		"porta_video": 4244,
 		"jpeg_largura": 1600,
-		"jpeg_qualidade": 0.75
+		"jpeg_qualidade": 0.75,
+		"mao_virtual": true,
+		"mao_sempre": false,
+		"mao_inclinacao": 0.0
 	}
 }
