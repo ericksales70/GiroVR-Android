@@ -43,6 +43,11 @@ struct Orientacao
 };
 static Orientacao g_ori;
 
+// Mão virtual (ponteiro dos menus): estado mandado pelo servidor do Giro VR
+// bit 0 = botão A do controle apertado (vira o gatilho da mão)
+// bit 1 = ponteiro ligado (mão "conectada")
+static std::atomic< uint32_t > g_maoFlags{ 0 };
+
 static long long agoraMs()
 {
 	return std::chrono::duration_cast< std::chrono::milliseconds >(
@@ -65,6 +70,35 @@ static HmdQuaternion_t eixoAngulo( double ax, double ay, double az, double graus
 	q.y = ay * s;
 	q.z = az * s;
 	return q;
+}
+
+static HmdQuaternion_t mult( const HmdQuaternion_t &a, const HmdQuaternion_t &b );
+
+// rotaciona o vetor v pelo quatérnio q
+static void girar( const HmdQuaternion_t &q, const double v[ 3 ], double out[ 3 ] )
+{
+	// t = 2 * cross(q.xyz, v); out = v + w*t + cross(q.xyz, t)
+	double tx = 2 * ( q.y * v[ 2 ] - q.z * v[ 1 ] );
+	double ty = 2 * ( q.z * v[ 0 ] - q.x * v[ 2 ] );
+	double tz = 2 * ( q.x * v[ 1 ] - q.y * v[ 0 ] );
+	out[ 0 ] = v[ 0 ] + q.w * tx + ( q.y * tz - q.z * ty );
+	out[ 1 ] = v[ 1 ] + q.w * ty + ( q.z * tx - q.x * tz );
+	out[ 2 ] = v[ 2 ] + q.w * tz + ( q.x * ty - q.y * tx );
+}
+
+static HmdQuaternion_t rotacaoCabeca()
+{
+	double yaw, pitch, roll;
+	{
+		std::lock_guard< std::mutex > l( g_ori.m );
+		yaw = g_ori.yaw;
+		pitch = g_ori.pitch;
+		roll = g_ori.roll;
+	}
+	// SteamVR: Y para cima, -Z para frente.
+	// virar à direita = giro negativo em Y; olhar para cima = giro positivo em X;
+	// inclinar para a direita = giro negativo em Z.
+	return mult( mult( eixoAngulo( 0, 1, 0, -yaw ), eixoAngulo( 1, 0, 0, pitch ) ), eixoAngulo( 0, 0, 1, -roll ) );
 }
 
 static HmdQuaternion_t mult( const HmdQuaternion_t &a, const HmdQuaternion_t &b )
@@ -517,20 +551,10 @@ public:
 
 	DriverPose_t GetPose() override
 	{
-		double yaw, pitch, roll;
-		{
-			std::lock_guard< std::mutex > l( g_ori.m );
-			yaw = g_ori.yaw;
-			pitch = g_ori.pitch;
-			roll = g_ori.roll;
-		}
 		DriverPose_t p{};
 		p.qWorldFromDriverRotation.w = 1;
 		p.qDriverFromHeadRotation.w = 1;
-		// SteamVR: Y para cima, -Z para frente.
-		// virar à direita = giro negativo em Y; olhar para cima = giro positivo em X;
-		// inclinar para a direita = giro negativo em Z.
-		p.qRotation = mult( mult( eixoAngulo( 0, 1, 0, -yaw ), eixoAngulo( 1, 0, 0, pitch ) ), eixoAngulo( 0, 0, 1, -roll ) );
+		p.qRotation = rotacaoCabeca();
 		p.vecPosition[ 0 ] = 0;
 		p.vecPosition[ 1 ] = alturaOlhos;
 		p.vecPosition[ 2 ] = 0;
@@ -544,12 +568,127 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// Mão virtual direita: aponta para onde a cabeça olha. Serve de ponteiro nos
+// menus do jogo; o gatilho dela é o botão A do controle do Xbox.
+// Finge ser um controle do Vive para o jogo usar os comandos padrão dele.
+// ---------------------------------------------------------------------------
+class MaoGiro : public ITrackedDeviceServerDriver
+{
+public:
+	uint32_t indice = k_unTrackedDeviceIndexInvalid;
+	std::atomic< bool > ativo{ false };
+	std::thread threadMao;
+	float alturaOlhos = 0.0f;
+	float inclinacao = 0.0f;   // graus extras para cima (+) ou para baixo (-)
+	bool sempre = false;       // true = mão sempre ligada (ignora o botão)
+	VRInputComponentHandle_t hGatilhoClick = k_ulInvalidInputComponentHandle;
+	VRInputComponentHandle_t hGatilhoValor = k_ulInvalidInputComponentHandle;
+	VRInputComponentHandle_t hOutros[ 8 ] = {};
+	VRInputComponentHandle_t hHaptico = k_ulInvalidInputComponentHandle;
+
+	EVRInitError Activate( uint32_t unObjectId ) override
+	{
+		indice = unObjectId;
+		PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer( indice );
+		VRProperties()->SetStringProperty( c, Prop_ModelNumber_String, "Vive. Controller MV" );
+		VRProperties()->SetStringProperty( c, Prop_ManufacturerName_String, "HTC" );
+		VRProperties()->SetStringProperty( c, Prop_TrackingSystemName_String, "girovr" );
+		VRProperties()->SetStringProperty( c, Prop_RenderModelName_String, "vr_controller_vive_1_5" );
+		VRProperties()->SetStringProperty( c, Prop_ControllerType_String, "vive_controller" );
+		VRProperties()->SetStringProperty( c, Prop_InputProfilePath_String, "{htc}/input/vive_controller_profile.json" );
+		VRProperties()->SetInt32Property( c, Prop_ControllerRoleHint_Int32, TrackedControllerRole_RightHand );
+		VRProperties()->SetBoolProperty( c, Prop_WillDriftInYaw_Bool, true );
+
+		IVRDriverInput *in = VRDriverInput();
+		in->CreateBooleanComponent( c, "/input/trigger/click", &hGatilhoClick );
+		in->CreateScalarComponent( c, "/input/trigger/value", &hGatilhoValor, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided );
+		in->CreateBooleanComponent( c, "/input/system/click", &hOutros[ 0 ] );
+		in->CreateBooleanComponent( c, "/input/application_menu/click", &hOutros[ 1 ] );
+		in->CreateBooleanComponent( c, "/input/grip/click", &hOutros[ 2 ] );
+		in->CreateBooleanComponent( c, "/input/trackpad/click", &hOutros[ 3 ] );
+		in->CreateBooleanComponent( c, "/input/trackpad/touch", &hOutros[ 4 ] );
+		in->CreateScalarComponent( c, "/input/trackpad/x", &hOutros[ 5 ], VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided );
+		in->CreateScalarComponent( c, "/input/trackpad/y", &hOutros[ 6 ], VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided );
+		in->CreateHapticComponent( c, "/output/haptic", &hHaptico );
+
+		ativo = true;
+		threadMao = std::thread( [ this ]() {
+			bool ultimoA = false, ultimoLigado = false, primeiro = true;
+			while ( ativo )
+			{
+				uint32_t f = g_maoFlags.load();
+				bool ligado = sempre || ( f & 2 ) != 0;
+				bool a = ligado && ( f & 1 ) != 0;
+				if ( a != ultimoA || primeiro )
+				{
+					VRDriverInput()->UpdateBooleanComponent( hGatilhoClick, a, 0 );
+					VRDriverInput()->UpdateScalarComponent( hGatilhoValor, a ? 1.0f : 0.0f, 0 );
+					ultimoA = a;
+				}
+				if ( ligado != ultimoLigado || primeiro )
+				{
+					registrar( ligado ? "[girovr] mao virtual ligada" : "[girovr] mao virtual desligada" );
+					ultimoLigado = ligado;
+				}
+				primeiro = false;
+				VRServerDriverHost()->TrackedDevicePoseUpdated( indice, poseMao( ligado ), sizeof( DriverPose_t ) );
+				std::this_thread::sleep_for( std::chrono::milliseconds( 8 ) );
+			}
+		} );
+		registrar( "[girovr] mao virtual ativada" );
+		return VRInitError_None;
+	}
+
+	void Deactivate() override
+	{
+		if ( ativo.exchange( false ) && threadMao.joinable() )
+			threadMao.join();
+		indice = k_unTrackedDeviceIndexInvalid;
+	}
+
+	void EnterStandby() override {}
+	void *GetComponent( const char * ) override { return nullptr; }
+	void DebugRequest( const char *, char *resp, uint32_t tam ) override
+	{
+		if ( tam >= 1 )
+			resp[ 0 ] = 0;
+	}
+
+	DriverPose_t poseMao( bool ligado )
+	{
+		const double kAlvo = 1.5;                         // distância do ponto que o olhar mira (m)
+		const double off[ 3 ] = { 0.0, -0.10, -0.15 };    // mão: 10 cm abaixo e 15 cm à frente dos olhos
+		HmdQuaternion_t qCab = rotacaoCabeca();
+		// inclina a mão um pouco para cima para o raio cruzar o olhar a ~1,5 m
+		double ajuste = std::atan2( -off[ 1 ], kAlvo + off[ 2 ] ) * 180.0 / 3.14159265358979323846 + inclinacao;
+		DriverPose_t p{};
+		p.qWorldFromDriverRotation.w = 1;
+		p.qDriverFromHeadRotation.w = 1;
+		p.qRotation = mult( qCab, eixoAngulo( 1, 0, 0, ajuste ) );
+		double o[ 3 ];
+		girar( qCab, off, o );
+		p.vecPosition[ 0 ] = o[ 0 ];
+		p.vecPosition[ 1 ] = alturaOlhos + o[ 1 ];
+		p.vecPosition[ 2 ] = o[ 2 ];
+		p.shouldApplyHeadModel = false;
+		p.willDriftInYaw = true;
+		p.poseIsValid = ligado;
+		p.deviceIsConnected = ligado;
+		p.result = ligado ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
+		return p;
+	}
+
+	DriverPose_t GetPose() override { return poseMao( sempre || ( g_maoFlags.load() & 2 ) != 0 ); }
+};
+
+// ---------------------------------------------------------------------------
 // Provedor: registra o óculos e escuta o UDP
 // ---------------------------------------------------------------------------
 class ProvedorGiro : public IServerTrackedDeviceProvider
 {
 public:
 	OculosGiro *oculos = nullptr;
+	MaoGiro *mao = nullptr;
 	std::atomic< bool > rodando{ false };
 	std::thread threadUdp;
 	SOCKET sock = INVALID_SOCKET;
@@ -568,6 +707,23 @@ public:
 		{
 			registrar( "[girovr] falha ao adicionar o oculos" );
 			return VRInitError_Driver_Unknown;
+		}
+
+		EVRSettingsError err = VRSettingsError_None;
+		bool usarMao = VRSettings()->GetBool( kSecao, "mao_virtual", &err );
+		if ( err != VRSettingsError_None ) usarMao = true;
+		if ( usarMao )
+		{
+			mao = new MaoGiro();
+			mao->alturaOlhos = oculos->alturaOlhos;
+			err = VRSettingsError_None;
+			float inc = VRSettings()->GetFloat( kSecao, "mao_inclinacao", &err );
+			if ( err == VRSettingsError_None ) mao->inclinacao = inc;
+			err = VRSettingsError_None;
+			bool sempre = VRSettings()->GetBool( kSecao, "mao_sempre", &err );
+			if ( err == VRSettingsError_None ) mao->sempre = sempre;
+			if ( !VRServerDriverHost()->TrackedDeviceAdded( "GIROVR-MAO-D", TrackedDeviceClass_Controller, mao ) )
+				registrar( "[girovr] falha ao adicionar a mao virtual" );
 		}
 		return VRInitError_None;
 	}
@@ -595,11 +751,17 @@ public:
 		setsockopt( sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof( timeout ) );
 		rodando = true;
 		threadUdp = std::thread( [ this ]() {
-			double d[ 6 ];
+			double d[ 8 ];
 			while ( rodando )
 			{
 				int n = recv( sock, (char *)d, sizeof( d ), 0 );
-				if ( n == (int)sizeof( d ) )
+				if ( n == 8 && std::memcmp( d, "GMAO", 4 ) == 0 )
+				{
+					uint32_t f;
+					std::memcpy( &f, (const char *)d + 4, 4 );
+					g_maoFlags = f;
+				}
+				else if ( n == 48 )
 				{
 					std::lock_guard< std::mutex > l( g_ori.m );
 					g_ori.yaw = d[ 3 ];
