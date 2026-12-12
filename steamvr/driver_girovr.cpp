@@ -642,7 +642,7 @@ public:
 					ultimoLigado = ligado;
 				}
 				primeiro = false;
-				VRServerDriverHost()->TrackedDevicePoseUpdated( indice, poseMao( ligado ), sizeof( DriverPose_t ) );
+				VRServerDriverHost()->TrackedDevicePoseUpdated( indice, poseMao( ligado, ( f & 2 ) != 0 ), sizeof( DriverPose_t ) );
 				std::this_thread::sleep_for( std::chrono::milliseconds( 8 ) );
 			}
 		} );
@@ -665,8 +665,23 @@ public:
 			resp[ 0 ] = 0;
 	}
 
-	DriverPose_t poseMao( bool ligado )
+	DriverPose_t poseMao( bool ligado, bool apontando = true )
 	{
+		if ( ligado && !apontando )
+		{
+			// ponteiro desligado: mão parada, abaixada ao lado do corpo (não atrapalha o jogo)
+			DriverPose_t p{};
+			p.qWorldFromDriverRotation.w = 1;
+			p.qDriverFromHeadRotation.w = 1;
+			p.qRotation.w = 1;
+			p.vecPosition[ 0 ] = 0.25;
+			p.vecPosition[ 1 ] = alturaOlhos - 0.65;
+			p.vecPosition[ 2 ] = -0.10;
+			p.poseIsValid = true;
+			p.deviceIsConnected = true;
+			p.result = TrackingResult_Running_OK;
+			return p;
+		}
 		const double kAlvo = 1.5;                         // distância do ponto que o olhar mira (m)
 		const double off[ 3 ] = { 0.0, -0.10, -0.15 };    // mão: 10 cm abaixo e 15 cm à frente dos olhos
 		HmdQuaternion_t qCab = rotacaoCabeca();
@@ -689,7 +704,7 @@ public:
 		return p;
 	}
 
-	DriverPose_t GetPose() override { return poseMao( sempre || ( g_maoFlags.load() & 2 ) != 0 ); }
+	DriverPose_t GetPose() override { return poseMao( sempre || ( g_maoFlags.load() & 2 ) != 0, ( g_maoFlags.load() & 2 ) != 0 ); }
 };
 
 // ---------------------------------------------------------------------------
@@ -749,6 +764,13 @@ public:
 					std::lock_guard< std::mutex > l( g_pad.m );
 					bt = g_pad.botoes; lt = g_pad.lt; rt = g_pad.rt;
 					lx = g_pad.lx; ly = g_pad.ly; rx = g_pad.rx; ry = g_pad.ry;
+				}
+				if ( g_maoFlags.load() & 2 )
+				{
+					// ponteiro ligado: o A vira clique da mão; o controle só passa B, View e Menu
+					bt &= ( 0x2000 | 0x0020 | 0x0010 );
+					lt = rt = 0;
+					lx = ly = rx = ry = 0;
 				}
 				IVRDriverInput *in = VRDriverInput();
 				for ( auto &b : botoes )
