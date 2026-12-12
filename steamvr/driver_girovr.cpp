@@ -803,13 +803,6 @@ public:
 					bt = g_pad.botoes; lt = g_pad.lt; rt = g_pad.rt;
 					lx = g_pad.lx; ly = g_pad.ly; rx = g_pad.rx; ry = g_pad.ry;
 				}
-				if ( g_maoFlags.load() & 2 )
-				{
-					// ponteiro ligado: o A vira clique da mão; o controle só passa B, View e Menu
-					bt &= ( 0x2000 | 0x0020 | 0x0010 );
-					lt = rt = 0;
-					lx = ly = rx = ry = 0;
-				}
 				IVRDriverInput *in = VRDriverInput();
 				for ( auto &b : botoes )
 					if ( b.caminho ) in->UpdateBooleanComponent( b.h, ( bt & b.mascara ) != 0, 0 );
