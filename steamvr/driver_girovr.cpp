@@ -618,7 +618,7 @@ public:
 			{
 				uint32_t f = g_maoFlags.load();
 				bool ligado = sempre || ( f & 2 ) != 0;
-				bool a = ligado && ( f & 1 ) != 0;
+				bool a = ( f & 2 ) != 0 && ( f & 1 ) != 0; // A só clica com o ponteiro ligado
 				if ( a != ultimoA || primeiro )
 				{
 					VRDriverInput()->UpdateBooleanComponent( hGatilhoClick, a, 0 );
