@@ -48,6 +48,17 @@ static Orientacao g_ori;
 // bit 1 = ponteiro ligado (mão "conectada")
 static std::atomic< uint32_t > g_maoFlags{ 0 };
 
+// Estado do controle do Xbox (XInput) mandado pelo servidor do Giro VR
+struct EstadoPad
+{
+	std::mutex m;
+	uint16_t botoes = 0;
+	uint8_t lt = 0, rt = 0;
+	int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+	std::atomic< long long > ultimo{ 0 };
+};
+static EstadoPad g_pad;
+
 static long long agoraMs()
 {
 	return std::chrono::duration_cast< std::chrono::milliseconds >(
@@ -682,6 +693,134 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// Controle virtual: o controle do Xbox visto pelo SteamVR como "gamepad", mas
+// com posição — ele fica à frente da cabeça e aponta para onde você olha.
+// Com a opção "Cursor do controle nos menus de RV" do jogo, o cursor dos
+// menus segue a cabeça. Substitui o complemento "gamepad" do SteamVR.
+// ---------------------------------------------------------------------------
+class ControleGiro : public ITrackedDeviceServerDriver
+{
+public:
+	uint32_t indice = k_unTrackedDeviceIndexInvalid;
+	std::atomic< bool > ativo{ false };
+	std::thread threadPad;
+	float alturaOlhos = 0.0f;
+	float inclinacao = 0.0f;
+	struct Botao { uint16_t mascara; const char *caminho; VRInputComponentHandle_t h; };
+	Botao botoes[ 16 ] = {
+		{ 0x1000, "/input/a/click", 0 }, { 0x2000, "/input/b/click", 0 },
+		{ 0x4000, "/input/x/click", 0 }, { 0x8000, "/input/y/click", 0 },
+		{ 0x0020, "/input/back/click", 0 }, { 0x0010, "/input/start/click", 0 },
+		{ 0x0001, "/input/dpad_up/click", 0 }, { 0x0002, "/input/dpad_down/click", 0 },
+		{ 0x0004, "/input/dpad_left/click", 0 }, { 0x0008, "/input/dpad_right/click", 0 },
+		{ 0x0100, "/input/shoulder_left/click", 0 }, { 0x0200, "/input/shoulder_right/click", 0 },
+		{ 0x0040, "/input/joystick_left/click", 0 }, { 0x0080, "/input/joystick_right/click", 0 },
+		{ 0x0400, "/input/guide/click", 0 }, { 0x0000, nullptr, 0 } };
+	VRInputComponentHandle_t hLT = 0, hRT = 0, hLX = 0, hLY = 0, hRX = 0, hRY = 0;
+
+	EVRInitError Activate( uint32_t unObjectId ) override
+	{
+		indice = unObjectId;
+		PropertyContainerHandle_t c = VRProperties()->TrackedDeviceToPropertyContainer( indice );
+		VRProperties()->SetStringProperty( c, Prop_ModelNumber_String, "Giro VR Gamepad" );
+		VRProperties()->SetStringProperty( c, Prop_ManufacturerName_String, "Giro VR" );
+		VRProperties()->SetStringProperty( c, Prop_TrackingSystemName_String, "girovr" );
+		VRProperties()->SetStringProperty( c, Prop_ControllerType_String, "gamepad" );
+		VRProperties()->SetStringProperty( c, Prop_InputProfilePath_String, "{gamepad}/input/gamepad_profile.json" );
+		VRProperties()->SetInt32Property( c, Prop_ControllerRoleHint_Int32, TrackedControllerRole_OptOut );
+		VRProperties()->SetBoolProperty( c, Prop_WillDriftInYaw_Bool, true );
+
+		IVRDriverInput *in = VRDriverInput();
+		for ( auto &b : botoes )
+			if ( b.caminho ) in->CreateBooleanComponent( c, b.caminho, &b.h );
+		in->CreateScalarComponent( c, "/input/trigger_left/value", &hLT, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided );
+		in->CreateScalarComponent( c, "/input/trigger_right/value", &hRT, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided );
+		in->CreateScalarComponent( c, "/input/joystick_left/x", &hLX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided );
+		in->CreateScalarComponent( c, "/input/joystick_left/y", &hLY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided );
+		in->CreateScalarComponent( c, "/input/joystick_right/x", &hRX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided );
+		in->CreateScalarComponent( c, "/input/joystick_right/y", &hRY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided );
+
+		ativo = true;
+		threadPad = std::thread( [ this ]() {
+			while ( ativo )
+			{
+				uint16_t bt; uint8_t lt, rt; int16_t lx, ly, rx, ry;
+				{
+					std::lock_guard< std::mutex > l( g_pad.m );
+					bt = g_pad.botoes; lt = g_pad.lt; rt = g_pad.rt;
+					lx = g_pad.lx; ly = g_pad.ly; rx = g_pad.rx; ry = g_pad.ry;
+				}
+				IVRDriverInput *in = VRDriverInput();
+				for ( auto &b : botoes )
+					if ( b.caminho ) in->UpdateBooleanComponent( b.h, ( bt & b.mascara ) != 0, 0 );
+				in->UpdateScalarComponent( hLT, lt / 255.0f, 0 );
+				in->UpdateScalarComponent( hRT, rt / 255.0f, 0 );
+				float x, y;
+				analogico( lx, ly, x, y );
+				in->UpdateScalarComponent( hLX, x, 0 );
+				in->UpdateScalarComponent( hLY, y, 0 );
+				analogico( rx, ry, x, y );
+				in->UpdateScalarComponent( hRX, x, 0 );
+				in->UpdateScalarComponent( hRY, y, 0 );
+				VRServerDriverHost()->TrackedDevicePoseUpdated( indice, GetPose(), sizeof( DriverPose_t ) );
+				std::this_thread::sleep_for( std::chrono::milliseconds( 8 ) );
+			}
+		} );
+		registrar( "[girovr] controle virtual ativado" );
+		return VRInitError_None;
+	}
+
+	// zona morta circular como a do XInput, saída de -1 a 1
+	static void analogico( int16_t ix, int16_t iy, float &x, float &y )
+	{
+		float fx = ix / 32767.0f, fy = iy / 32767.0f;
+		float m = std::sqrt( fx * fx + fy * fy );
+		const float zona = 0.24f;
+		if ( m < zona ) { x = 0; y = 0; return; }
+		float k = ( ( m - zona ) / ( 1.0f - zona ) ) / m;
+		x = fx * k; y = fy * k;
+		if ( x > 1 ) x = 1; if ( x < -1 ) x = -1;
+		if ( y > 1 ) y = 1; if ( y < -1 ) y = -1;
+	}
+
+	void Deactivate() override
+	{
+		if ( ativo.exchange( false ) && threadPad.joinable() )
+			threadPad.join();
+		indice = k_unTrackedDeviceIndexInvalid;
+	}
+	void EnterStandby() override {}
+	void *GetComponent( const char * ) override { return nullptr; }
+	void DebugRequest( const char *, char *resp, uint32_t tam ) override
+	{
+		if ( tam >= 1 )
+			resp[ 0 ] = 0;
+	}
+
+	DriverPose_t GetPose() override
+	{
+		const double off[ 3 ] = { 0.0, -0.10, -0.25 };
+		HmdQuaternion_t qCab = rotacaoCabeca();
+		double ajuste = std::atan2( -off[ 1 ], 1.5 + off[ 2 ] ) * 180.0 / 3.14159265358979323846 + inclinacao;
+		DriverPose_t p{};
+		p.qWorldFromDriverRotation.w = 1;
+		p.qDriverFromHeadRotation.w = 1;
+		p.qRotation = mult( qCab, eixoAngulo( 1, 0, 0, ajuste ) );
+		double o[ 3 ];
+		girar( qCab, off, o );
+		p.vecPosition[ 0 ] = o[ 0 ];
+		p.vecPosition[ 1 ] = alturaOlhos + o[ 1 ];
+		p.vecPosition[ 2 ] = o[ 2 ];
+		p.shouldApplyHeadModel = false;
+		p.willDriftInYaw = true;
+		p.poseIsValid = true;
+		p.deviceIsConnected = true;
+		p.result = TrackingResult_Running_OK;
+		return p;
+	}
+};
+
+// ---------------------------------------------------------------------------
 // Provedor: registra o óculos e escuta o UDP
 // ---------------------------------------------------------------------------
 class ProvedorGiro : public IServerTrackedDeviceProvider
@@ -689,6 +828,7 @@ class ProvedorGiro : public IServerTrackedDeviceProvider
 public:
 	OculosGiro *oculos = nullptr;
 	MaoGiro *mao = nullptr;
+	ControleGiro *pad = nullptr;
 	std::atomic< bool > rodando{ false };
 	std::thread threadUdp;
 	SOCKET sock = INVALID_SOCKET;
@@ -710,8 +850,22 @@ public:
 		}
 
 		EVRSettingsError err = VRSettingsError_None;
+		bool usarPad = VRSettings()->GetBool( kSecao, "controle_virtual", &err );
+		if ( err != VRSettingsError_None ) usarPad = true;
+		if ( usarPad )
+		{
+			pad = new ControleGiro();
+			pad->alturaOlhos = oculos->alturaOlhos;
+			err = VRSettingsError_None;
+			float inc = VRSettings()->GetFloat( kSecao, "controle_inclinacao", &err );
+			if ( err == VRSettingsError_None ) pad->inclinacao = inc;
+			if ( !VRServerDriverHost()->TrackedDeviceAdded( "GIROVR-PAD", TrackedDeviceClass_Controller, pad ) )
+				registrar( "[girovr] falha ao adicionar o controle virtual" );
+		}
+
+		err = VRSettingsError_None;
 		bool usarMao = VRSettings()->GetBool( kSecao, "mao_virtual", &err );
-		if ( err != VRSettingsError_None ) usarMao = true;
+		if ( err != VRSettingsError_None ) usarMao = false;
 		if ( usarMao )
 		{
 			mao = new MaoGiro();
@@ -755,7 +909,20 @@ public:
 			while ( rodando )
 			{
 				int n = recv( sock, (char *)d, sizeof( d ), 0 );
-				if ( n == 8 && std::memcmp( d, "GMAO", 4 ) == 0 )
+				if ( n == 16 && std::memcmp( d, "GPAD", 4 ) == 0 )
+				{
+					const char *q = (const char *)d + 4;
+					std::lock_guard< std::mutex > l( g_pad.m );
+					std::memcpy( &g_pad.botoes, q, 2 );
+					g_pad.lt = (uint8_t)q[ 2 ];
+					g_pad.rt = (uint8_t)q[ 3 ];
+					std::memcpy( &g_pad.lx, q + 4, 2 );
+					std::memcpy( &g_pad.ly, q + 6, 2 );
+					std::memcpy( &g_pad.rx, q + 8, 2 );
+					std::memcpy( &g_pad.ry, q + 10, 2 );
+					g_pad.ultimo = agoraMs();
+				}
+				else if ( n == 8 && std::memcmp( d, "GMAO", 4 ) == 0 )
 				{
 					uint32_t f;
 					std::memcpy( &f, (const char *)d + 4, 4 );
