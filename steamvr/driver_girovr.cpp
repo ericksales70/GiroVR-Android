@@ -861,7 +861,7 @@ public:
 					bt = g_pad.botoes; lt = g_pad.lt; rt = g_pad.rt;
 					lx = g_pad.lx; ly = g_pad.ly; rx = g_pad.rx; ry = g_pad.ry;
 				}
-				if ( g_maoFlags.load() & 2 ) // menu aberto (View): o jogo só "sente" a mão
+				if ( !g_modoCentro.load() && ( g_maoFlags.load() & 2 ) )
 				{
 					// ponteiro ligado: o jogo precisa "sentir" só a mão nos menus. O A vira clique da mão,
 					// o analógico esquerdo move a mira dela; o controle só passa B, View e Menu.
