@@ -48,6 +48,13 @@ static Orientacao g_ori;
 // bit 1 = ponteiro ligado (mão "conectada")
 static std::atomic< uint32_t > g_maoFlags{ 0 };
 
+// Modo "ponto no centro": a mão virtual fica sempre ligada, presa na cabeça e
+// apontando reto para frente (o raio cai no centro da visão). O A é o clique.
+// Não há botão para ligar/desligar o ponteiro.
+static std::atomic< bool > g_modoCentro{ false };
+// desenha um pontinho no centro de cada olho na imagem mandada ao celular
+static std::atomic< bool > g_pontoCentro{ false };
+
 // Estado do controle do Xbox (XInput) mandado pelo servidor do Giro VR
 struct EstadoPad
 {
@@ -388,6 +395,8 @@ public:
 				qL = pixL; qA = pixA; bgra = pixBgra;
 				quadroNovo = false;
 			}
+			if ( g_pontoCentro.load() )
+				desenharPonto( local.data(), qL, qA );
 			std::vector< uint8_t > jpg;
 			if ( codificar( wic, local.data(), qL, qA, bgra, jpg ) )
 			{
@@ -406,6 +415,31 @@ public:
 		}
 		wic->Release();
 		CoUninitialize();
+	}
+
+	// pontinho branco com borda escura no centro de cada olho (os dois olhos lado a lado)
+	static void desenharPonto( uint8_t *px, UINT larg, UINT alt )
+	{
+		if ( !px || larg < 64 || alt < 64 ) return;
+		int r = (int)( larg / 600 );                // raio do miolo branco
+		if ( r < 3 ) r = 3;
+		const int borda = r + ( r + 1 ) / 2;        // anel escuro em volta
+		const int cy = (int)alt / 2;
+		for ( int olho = 0; olho < 2; olho++ )
+		{
+			const int cx = (int)( larg / 4 + olho * ( larg / 2 ) );
+			for ( int dy = -borda; dy <= borda; dy++ )
+				for ( int dx = -borda; dx <= borda; dx++ )
+				{
+					int d2 = dx * dx + dy * dy;
+					if ( d2 > borda * borda ) continue;
+					int x = cx + dx, y = cy + dy;
+					if ( x < 0 || y < 0 || x >= (int)larg || y >= (int)alt ) continue;
+					uint8_t *q = px + ( (size_t)y * larg + x ) * 4;
+					uint8_t c = ( d2 <= r * r ) ? 255 : 20;
+					q[ 0 ] = q[ 1 ] = q[ 2 ] = c;
+				}
+		}
 	}
 
 	bool codificar( IWICImagingFactory *wic, uint8_t *dados, UINT larg, UINT alt, bool bgra, std::vector< uint8_t > &saida )
@@ -645,10 +679,12 @@ public:
 			while ( ativo )
 			{
 				uint32_t f = g_maoFlags.load();
+				if ( g_modoCentro.load() )
+					f = ( f & 1 ) | 2; // ponteiro sempre ligado; só o A importa
 				bool apontando = ( f & 2 ) != 0;
 				if ( apontando && !apontavaAntes ) { desvioYaw = 0.0; desvioPitch = 0.0; } // começa no centro do olhar
 				apontavaAntes = apontando;
-				if ( apontando )
+				if ( apontando && !g_modoCentro.load() )
 				{
 					// analógico esquerdo move a mira (70 graus por segundo no máximo)
 					int16_t lx, ly;
@@ -666,7 +702,7 @@ public:
 					if ( np < -45 ) np = -45;
 					desvioYaw = ny; desvioPitch = np;
 				}
-				bool ligado = sempre || ( f & 2 ) != 0;
+				bool ligado = sempre || g_modoCentro.load() || ( f & 2 ) != 0;
 				bool a = ( f & 2 ) != 0 && ( f & 1 ) != 0; // A só clica com o ponteiro ligado
 				if ( a != ultimoA || primeiro )
 				{
@@ -705,6 +741,28 @@ public:
 
 	DriverPose_t poseMao( bool ligado, bool apontando = true )
 	{
+		if ( g_modoCentro.load() )
+		{
+			// mão 10 cm atrás do centro da cabeça, apontando para onde você olha:
+			// o raio passa pelo meio dos olhos e cai no centro da visão (fica fora da vista)
+			const double atras[ 3 ] = { 0.0, 0.0, 0.10 };
+			HmdQuaternion_t qCab = rotacaoCabeca();
+			DriverPose_t p{};
+			p.qWorldFromDriverRotation.w = 1;
+			p.qDriverFromHeadRotation.w = 1;
+			p.qRotation = mult( qCab, eixoAngulo( 1, 0, 0, inclinacao ) );
+			double o[ 3 ];
+			girar( qCab, atras, o );
+			p.vecPosition[ 0 ] = o[ 0 ];
+			p.vecPosition[ 1 ] = alturaOlhos + o[ 1 ];
+			p.vecPosition[ 2 ] = o[ 2 ];
+			p.shouldApplyHeadModel = true; // igual ao óculos, para o raio sair do mesmo ponto dos olhos
+			p.willDriftInYaw = true;
+			p.poseIsValid = true;
+			p.deviceIsConnected = true;
+			p.result = TrackingResult_Running_OK;
+			return p;
+		}
 		if ( ligado && !apontando )
 		{
 			// ponteiro desligado: mão parada, abaixada ao lado do corpo (não atrapalha o jogo)
@@ -742,7 +800,7 @@ public:
 		return p;
 	}
 
-	DriverPose_t GetPose() override { return poseMao( sempre || ( g_maoFlags.load() & 2 ) != 0, ( g_maoFlags.load() & 2 ) != 0 ); }
+	DriverPose_t GetPose() override { return poseMao( sempre || g_modoCentro.load() || ( g_maoFlags.load() & 2 ) != 0, g_modoCentro.load() || ( g_maoFlags.load() & 2 ) != 0 ); }
 };
 
 // ---------------------------------------------------------------------------
@@ -803,7 +861,7 @@ public:
 					bt = g_pad.botoes; lt = g_pad.lt; rt = g_pad.rt;
 					lx = g_pad.lx; ly = g_pad.ly; rx = g_pad.rx; ry = g_pad.ry;
 				}
-				if ( g_maoFlags.load() & 2 )
+				if ( !g_modoCentro.load() && ( g_maoFlags.load() & 2 ) )
 				{
 					// ponteiro ligado: o jogo precisa "sentir" só a mão nos menus. O A vira clique da mão,
 					// o analógico esquerdo move a mira dela; o controle só passa B, View e Menu.
@@ -923,6 +981,14 @@ public:
 			if ( !VRServerDriverHost()->TrackedDeviceAdded( "GIROVR-PAD", TrackedDeviceClass_Controller, pad ) )
 				registrar( "[girovr] falha ao adicionar o controle virtual" );
 		}
+
+		err = VRSettingsError_None;
+		bool centro = VRSettings()->GetBool( kSecao, "mao_centro", &err );
+		g_modoCentro = ( err == VRSettingsError_None ) && centro;
+		err = VRSettingsError_None;
+		bool ponto = VRSettings()->GetBool( kSecao, "ponto_centro", &err );
+		g_pontoCentro = ( err == VRSettingsError_None ) && ponto;
+		if ( g_modoCentro ) registrar( "[girovr] modo ponto no centro" );
 
 		err = VRSettingsError_None;
 		bool usarMao = VRSettings()->GetBool( kSecao, "mao_virtual", &err );
